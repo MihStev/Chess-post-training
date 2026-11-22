@@ -5,3 +5,10 @@ my_model*/
 results/
 *.games.jsonl
 submission.enc
+
+# local tools (Stockfish binary: python -m distill.get_stockfish)
+tools/
+
+# experiment outputs: only the submitted weights are tracked
+work/*
+!work/submission/
