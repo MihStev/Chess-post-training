@@ -1,123 +1,90 @@
----
-title: Chess Post-Training Homework
-emoji: ♟️
-colorFrom: gray
-colorTo: yellow
-sdk: gradio
-sdk_version: 6.31.0
-app_file: app.py
-pinned: true
-license: mit
-short_description: Post-train a 1M-parameter chess language model
----
+# Chess post-training: PPO for a 1M-parameter chess language model
 
-# Chess Post-Training Homework (LLM course 2026)
+Post-training a small GPT-style chess model (946,816 parameters, 4 layers) so that it plays stronger chess,
+for the LLM course 2026 homework ([original assignment](https://huggingface.co/spaces/nathanael-fijalkow/chess-post-training)).
 
-You get a small language model (**946,816 parameters**, GPT-style, 4 layers) that was **pre-trained** on 940k Lichess games to predict the next move. It plays mostly legal moves.
+The model reads the game as a list of UCI moves (`[BOS] e2e4 e7e5 g1f3 ...`), never sees the board, and plays its
+top-scoring legal move greedily. Only the weights may change; architecture, tokenizer and inference are fixed.
+The grade combines the score against a small alpha-beta engine (levels 1-3) and Elo in a tournament between
+all submitted models.
 
-**Your job: post-train it so that it plays better chess.** SFT, distillation, RL
-(REINFORCE, PPO, GRPO, ...), preference optimization (DPO, ...), self-play, expert iteration, curriculum, any mix: it is up to you. 
+## Results
 
-IMPORTANT: you submit **only the weights**, everything else is fixed!
+| model | P (engine L1-L3) | Elo (base = 1000) |
+|---|---|---|
+| base model | 0.07-0.09 | 1000 |
+| Phase A: Stockfish distillation + DAgger | 0.07-0.08 | 980-986 |
+| **Phase B: PPO with opponent-aware critic (submitted)** | **0.11-0.13** | **980-993** |
 
-**Inference procedure** (`chess_hw/play.py`): the model reads `[BOS] m1 m2 ... mk` (all moves of the game so far, in UCI, e.g. `e2e4 e7e5 g1f3`) and does **one forward pass**.
-The highest-scoring token is tried first; if it is not a legal move, the 2nd, then the 3rd. If none of the 3 is legal, **the model plays a random (legal) move**. The model never sees the list of legal moves. Decoding is greedy, hence deterministic.
+Ranges cover several evaluation seeds (300-600 games per engine level each) and several league runs.
+The submitted weights are in [`work/submission/rl_critic2_iter0055/`](work/submission/rl_critic2_iter0055/).
 
-Games last at most 250 plies (then: draw), since the context window is 256 tokens.
+## Approach
 
-## 2. Setup
+```
+Phase A  Lichess games ──Stockfish soft labels (top-5)──► distillation + DAgger           ✗ P flat, Elo down
+Phase B  PPO
+   rollout: 14 CPU workers play 1024 games per iteration
+            opponents: engine L1-L3, base model, own snapshots
+            Stockfish 19 (2000 nodes) evaluates positions for the critic and the draw penalty
+   learner (RTX 3060):
+      policy ChessGPT ── PPO-clip + KL to base (β 0.3) + legality loss + Lichess replay
+        └─ board-map head (training only): predicts all 64 squares → internal board state
+      critic (training only): opponent, Φ, move number, piece counts → V(s)
+   reward: +1 win, −1 loss, draw −c·Φ(end)
+```
 
-This Space **is** the homework repository: clone it to get the model, the code and the
-evaluation. Binary files (base weights, opening book) are stored with git-lfs.
+1. **Stockfish distillation (did not work).** Top-1 agreement with Stockfish stays at ~30% and P does not move:
+   a model that only sees moves cannot imitate a search engine.
+2. **PPO with a weak KL anchor.** The policy drifts away from the base model and loses Elo.
+3. **Strong KL anchor (β 0.3), lower lr, T 0.5.** Elo is preserved, P improves, then plateaus.
+4. **Critic diagnosis.** The critic did not know who it was playing, yet the opponent explains 43% of the outcome
+   variance, and the Stockfish evaluation barely predicts results within an opponent. A compact,
+   opponent-aware critic raised explained variance from ~0 to ~0.7 and gave the submitted model.
+5. **Elo experiments (did not beat the submission).** Most model-vs-model games end in threefold repetition, often
+   from winning positions. A higher draw penalty, fine-tuning on replays that avoid repetitions, and masked
+   self-distillation that removes repeating moves all raised Elo by up to +19, but lowered P by more than that
+   was worth.
+
+Details: [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md) (every run with numbers and conclusions) and
+[docs/PPO_DESIGN.md](docs/PPO_DESIGN.md) (architecture, loss, reward, hyperparameters).
+The submitted write-up is [WRITEUP.md](WRITEUP.md).
+
+## Repository layout
+
+| path | contents |
+|---|---|
+| `chess_hw/`, `evaluate.py`, `submit.py`, `base_model/`, `examples/` | course-provided package, evaluation, submission and base weights (unchanged) |
+| `rl/` | Phase B: `rollout.py` (parallel games + Stockfish Φ), `ppo.py` (GAE, PPO learner, losses), `heads.py` (critic, board map), `cli.py` (resumable training), `selftest.py`; `branch.py`, `antirep.py`, `norep.py` (anti-repetition experiments) |
+| `distill/` | Phase A: Stockfish labelling, distillation, DAgger, head-to-head matches |
+| `scripts/` | `eval_multi.py` (engine score over several seeds), `league.py` (round-robin Elo, Bradley-Terry), `grade.py` / `grading.py` (grade estimate) |
+| `work/submission/` | submitted weights |
+
+## Reproduction
+
+Setup (uv, CUDA PyTorch, Stockfish, Lichess data): [SETUP.md](SETUP.md).
 
 ```bash
-git lfs install                                        # once (https://git-lfs.com)
-git clone https://huggingface.co/spaces/nathanael-fijalkow/chess-post-training
-cd chess-post-training
-uv sync                                                # creates .venv with all dependencies (uv.lock)
-uv run evaluate.py --model base_model --levels 0 1 --n_openings 10 --workers 4
+python -m rl.selftest
+python -m distill.pipeline label --n_games 20000 --workers 14        # Lichess replay data -> work/a0/lichess
+python -m rl.cli --run ppo_base_kl30_T05 --init base_model --iters 75 --games 1024 \
+    --beta_kl 0.3 --lr 1e-5 --temperature 0.5 --critic_lr 1e-4 --workers 14
+python -m rl.cli --run ppo_critic2_from75 --init work/rl/ppo_base_kl30_T05/iter_0075 --ref base_model \
+    --iters 60 --games 1024 --beta_kl 0.3 --lr 1e-5 --temperature 0.5 --workers 14
+python scripts/eval_multi.py --models work/rl/ppo_critic2_from75/iter_0055 --seeds 300 301 302 --n_openings 50
+python scripts/league.py --models work/rl/ppo_critic2_from75/iter_0055 --n 100
 ```
 
-We use [uv](https://docs.astral.sh/uv/) (install: `curl -LsSf https://astral.sh/uv/install.sh | sh`).
-`uv run <script>` runs any script in the project environment; add your own dependencies with
-`uv add <package>` (e.g. `uv add wandb`). CPU is enough for evaluation; a GPU helps for training.
+The first PPO run used an earlier critic (64 squares, anchored at Φ) that has since been replaced, so the first
+command does not reproduce it exactly.
 
-Without git-lfs: `uvx hf download nathanael-fijalkow/chess-post-training --repo-type space --local-dir chess-post-training`.
+## Acknowledgements
 
-What you get:
+The task, the base model, the `chess_hw` package, the evaluation and submission scripts are from the course
+homework by Nathanaël Fijalkow. Pre-training and replay data: [Lichess](https://lichess.org) games via
+[`dlouapre/lichess_2025-01_1M`](https://huggingface.co/datasets/dlouapre/lichess_2025-01_1M).
+Teacher and evaluator: [Stockfish](https://stockfishchess.org).
 
-```
-chess_hw/          fixed package: model.py, tokenizer.py, play.py (inference), engine.py, match.py (games,
-                   openings, evaluation), checks.py (submission checks), crypto.py (encryption)
-base_model/        the pre-trained weights (model.safetensors)
-evaluate.py        evaluation against the engine
-submit.py          submission (check + encrypt + upload)
-examples/          legal_finetune.py (minimal), onpolicy_legality.py (baseline)
-TEMPLATE_WRITEUP.md
-pyproject.toml, uv.lock   environment (uv sync)
-```
+## License
 
-Updates to the code (bug fixes) will be announced; `git pull` to get them.
-
-Load, train and save:
-
-```python
-from chess_hw import load_model, save_model, ChessTokenizer
-model = load_model("base_model", device="cuda")      # a ChessGPT (torch.nn.Module)
-tok = ChessTokenizer()
-ids = torch.tensor([tok.encode(["e2e4", "e7e5"])], device="cuda")
-logits = model(ids)                                   # (1, 3, 1971): next-move logits at each position
-...                                                   # your training loop
-save_model(model, "my_model")                         # -> my_model/model.safetensors
-```
-
-Pre-training data: [`dlouapre/lichess_2025-01_1M`](https://huggingface.co/datasets/dlouapre/lichess_2025-01_1M)
-(the base model saw games 0 to 939,999 of the `train` split, converted to UCI).
-
-## 3. Evaluation
-
-```bash
-uv run evaluate.py --model my_model --levels 0 1 2 3 --n_openings 50 --workers 8 --out results/me.json
-```
-
-**Against the engine.** `chess_hw/engine.py` is a small deterministic alpha-beta engine, with levels `0` (random legal moves), `1`, `2`, `3`, `4` (search depth 1 to 4 plies). Each game starts from an 8-ply opening taken from a book of 31k real openings (`chess_hw/openings.txt.gz`); the **seed** chooses the openings and each opening is played twice (once per color). Score per level = (wins + 0.5 x draws) / games. We also report the legal-move rates and the fraction of moves that had to be replaced by a random move.
-
-**The official evaluation uses exactly this code with different, private seeds**
-(hence different openings), so over-fitting to seed 0 does not help.
-
-**Tournament.** We may also play all submitted models against each other (round robin, same rules, private openings) and compute Elo ratings.
-
-## 4. Rules
-
-Allowed (and encouraged) at **training** time: anything. Use python-chess, the provided engine, Stockfish or any other engine to generate data, label positions, compute rewards, check legality; use the Lichess dataset or any other chess data; use any compute you have.
-
-AI-coding the whole thing is fine.
-
-Not allowed:
-- submitting anything other than weights for the provided architecture (we ignore any code, config or tokenizer anyway: we load your tensors into **our** `ChessGPT`);
-- submitting someone else's weights, or weights derived from another student's weights (we compare all submissions with each other: weight deltas from the base model, move choices on probe positions, write-ups);
-- we'll use the latest submission repo per student.
-
-## 5. Submitting
-
-1. Create a Hugging Face account and join the organization
-   [`llm-course-2026`](https://huggingface.co/llm-course-2026) using the invite link from the course page (role: *contributor*).
-2. `uv run hf auth login` with a token that has **write** access.
-3. Write `WRITEUP.md` (method, what worked, what did not, numbers; see `TEMPLATE_WRITEUP.md`).
-4. Run
-
-   ```bash
-   uv run submit.py --model my_model --writeup WRITEUP.md
-   ```
-
-`submit.py` checks your weights (exact architecture, float32, not the unchanged base model), bundles them with your write-up, **encrypts the bundle with the instructor's public key** and uploads `submission.enc` to `llm-course-2026/chess-<your-username>`. Other students can see that you submitted, but they cannot read your weights or your write-up. You can resubmit as often as you like; **we grade the last commit before the deadline** (Hugging Face server time).
-
-## 6. Ideas to get started
-
-- `examples/legal_finetune.py`: minimal script showing the mechanics (pushes probability mass onto legal moves, using python-chess at training time). Small effect.
-- `examples/onpolicy_legality.py`: a real baseline. The model plays against the engine; then it is trained on those games with a legality loss at every ply, optionally with engine distillation and Lichess replay. 4 rounds x 3000 games (~25 min on 20 cores + a GPU) take the mean score (levels 0-3, seed 0) from 0.225 to 0.256, with most of the gain at levels 1-3 (0.15 -> 0.22, 0.06 -> 0.105, 0.01 -> 0.065).
-- Distillation: label positions with a strong engine (e.g. Stockfish) and fine-tune on its moves.
-- Filter the Lichess data on high-rated games (you have to find the ratings elsewhere) or on decisive games, and fine-tune on the winner's moves.
-- RL against the provided engine or against yourself: reward = game result (plus shaping: legality, material, ...), REINFORCE / PPO / GRPO with a KL penalty to the base model.
-- DPO on (good move, bad move) pairs labelled by an engine.
-- Watch for catastrophic forgetting: it is easy to win more at level 1 and forget the rules in long games.
+MIT, see [LICENSE](LICENSE).
