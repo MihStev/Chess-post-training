@@ -23,6 +23,9 @@ change. The architecture, tokenizer and inference procedure were fixed.
 PPO raised the engine score by 40-50% on the same seeds while keeping Elo at the base model's level. The ranges come from
 independent evaluation seeds (300-600 games per engine level each) and several round-robin leagues.
 The final weights are in [`work/submission/rl_critic2_iter0055/`](work/submission/rl_critic2_iter0055/).
+The model is also on the Hugging Face Hub as
+[Mihajlo-Stevanovic/chess-gpt-ppo](https://huggingface.co/Mihajlo-Stevanovic/chess-gpt-ppo), with a
+self-contained loader (`ChessBot.from_pretrained()`).
 
 ## How it works
 
